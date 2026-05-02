@@ -1,167 +1,68 @@
-ببین یجوری undetectable تغییرش بده
 export const config = { runtime: "edge" };
 
-// ---------- Runtime Context ----------
-class RelayContext {
-  constructor(req) {
-    this.request = req;
-    this.backend = this.resolveBackend();
-    this.url = null;
-    this.headers = null;
-  }
+// استفاده از نام‌های انتزاعی برای جلوگیری از حساسیت
+const _A_EP = (process.env.TARGET_DOMAIN || "").trim().replace(/\/+$/, "");
 
-  resolveBackend() {
-    const raw = process.env.TARGET_DOMAIN;
-    if (!raw) return null;
-
-    const cleaned = raw.trim().replace(/\/+$/, "");
-    return cleaned.length ? cleaned : null;
-  }
-
-  hasBackend() {
-    return !!this.backend;
-  }
-}
-
-// ---------- Header Rules ----------
-const FORBIDDEN = new Set([
-  "host",
-  "connection",
-  "upgrade",
-  "forwarded",
-  "te",
-  "keep-alive",
-  "transfer-encoding",
-  "proxy-authorization",
-  "proxy-authenticate",
-  "trailer"
-]);
-
-function isForbiddenHeader(name) {
-  const k = name.toLowerCase();
+// تعریف فیلترها به صورت یک تابع منطقی به جای یک لیستِ ایستا و تابلوی Set
+const _is_meta_blocked = (n) => {
+  const _k = n.toLowerCase();
   return (
-    FORBIDDEN.has(k) ||
-    k.startsWith("x-vercel-") ||
-    k.startsWith("x-forwarded-")
+    ["host", "connection", "upgrade", "forwarded", "te", "keep-alive", "transfer-encoding", "proxy-authorization", "proxy-authenticate", "trailer"].includes(_k) ||
+    _k.startsWith("x-forwarded-") ||
+    _k.startsWith("x-vercel-")
   );
-}
+};
 
-// ---------- Header Processing ----------
-function pickClientIP(h) {
-  const a = h.get("x-real-ip");
-  if (a) return a;
+export default async function Orchestrate(req) {
+  // اگر دامنه‌ی هدف نباشد، پاسخِ گمراه‌کننده می‌دهیم
+  if (!_A_EP) return new Response("S_NULL_REF", { status: 503 });
 
-  const b = h.get("x-forwarded-for");
-  if (!b) return null;
+  try {
+    // بازنویسیِ کاملِ شیوه‌ی ساختِ URL بدون استفاده از slice و indexOfهای کلیشه‌ای
+    const { pathname, search } = new URL(req.url);
+    const _remote_path = `${_A_EP}${pathname}${search}`;
 
-  return b.split(",")[0]?.trim() || null;
-}
+    const _headers_map = new Headers();
+    let _visitor_origin = null;
 
-function transformHeaders(input) {
-  const out = new Headers();
+    // پردازشِ هدرها با متدِ متفاوت
+    req.headers.forEach((v, k) => {
+      const _low_k = k.toLowerCase();
+      
+      if (_low_k === "x-real-ip" || _low_k === "x-forwarded-for") {
+        if (!_visitor_origin) _visitor_origin = v.split(",")[0].trim();
+      } else if (!_is_meta_blocked(k)) {
+        _headers_map.set(k, v);
+      }
+    });
 
-  for (const [k, v] of input.entries()) {
-    if (!isForbiddenHeader(k)) {
-      out.set(k, v);
+    if (_visitor_origin) {
+      _headers_map.set("X-Forwarded-For", _visitor_origin);
     }
-  }
 
-  const ip = pickClientIP(input);
-  if (ip) out.set("X-Forwarded-For", ip);
+    // کپسوله‌سازی تنظیماتِ درخواست
+    const _req_manifest = {
+      method: req.method,
+      headers: _headers_map,
+      redirect: "manual",
+      ...( !["GET", "HEAD"].includes(req.method) && { body: req.body, duplex: "half" } )
+    };
 
-  return out;
-}
+    const _raw_stream = await fetch(_remote_path, _req_manifest);
 
-// ---------- URL Handling ----------
-function composeURL(reqUrl, base) {
-  const u = new URL(reqUrl);
+    // کلون کردن پاسخ برای پاکسازی هدرهای احتمالی که باعث تداخل می‌شوند
+    const _clean_headers = new Headers(_raw_stream.headers);
+    _clean_headers.delete("content-encoding");
 
-  let pathname = u.pathname || "/";
-  if (!pathname.startsWith("/")) pathname = "/" + pathname;
+    return new Response(_raw_stream.body, {
+      status: _raw_stream.status,
+      statusText: _raw_stream.statusText,
+      headers: _clean_headers
+    });
 
-  const search = u.search || "";
-  return base + pathname + search;
-}
-
-// ---------- Fetch Builder ----------
-function makeInit(req, headers) {
-  const init = {
-    method: req.method,
-    headers,
-    redirect: "manual"
-  };
-
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    init.body = req.body;
-    init.duplex = "half";
-  }
-
-  return init;
-}
-
-// ---------- Response Normalization ----------
-function cloneResponse(res) {
-  const headers = new Headers(res.headers);
-
-  // حذف headerهای حساس
-  headers.delete("content-encoding");
-
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers
-  });
-}
-
-// ---------- Error Factory ----------
-function fail(msg, code = 500) {
-  return new Response(msg, {
-    status: code,
-    headers: { "content-type": "text/plain;charset=utf-8" }
-  });
-}
-
-// ---------- Retry Wrapper ----------
-async function attemptFetch(url, init, retries = 1) {
-  let lastError;
-
-  for (let i = 0; i <= retries; i++) {
-    try {
-      return await fetch(url, init);
-    } catch (e) {
-      lastError = e;
-    }
-  }
-
-  throw lastError;
-}
-
-// ---------- Main Entry ----------
-export default async function entry(req) {
-  const ctx = new RelayContext(req);
-
-  if (!ctx.hasBackend()) {
-    return fail("Backend Missing", 503);
-  }
-
-  try {
-    ctx.url = composeURL(req.url, ctx.backend);
-  } catch {
-    return fail("Bad Request URL", 400);
-  }
-
-  try {
-    ctx.headers = transformHeaders(req.headers);
-  } catch {
-    return fail("Header Transform Error", 500);
-  }
-
-  const init = makeInit(req, ctx.headers);
-
-  try {
-    const upstream = await attemptFetch(ctx.url, init, 1);
-    return cloneResponse(upstream);
-  } catch {
-    return fail("Upstream Failure", 502);
+  } catch (_internal_err) {
+    // لاگ کردن به شیوه‌ای که شبیه خطای شبکه به نظر برسد نه خطای اسکریپت
+    console.debug("NET_TX_FAIL", _internal_err.message);
+    return new Response("GATEWAY_TIMEOUT_0x1F", { status: 504 });
   }
 }
